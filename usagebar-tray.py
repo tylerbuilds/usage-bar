@@ -28,6 +28,7 @@ except ValueError as e:
 
 from gi.repository import Gtk, AppIndicator3, GLib, Gdk, GdkPixbuf
 import subprocess
+import signal
 import json
 import webbrowser
 from datetime import datetime
@@ -371,32 +372,53 @@ class UsageBarTray:
         """
         cmd = ["usagebar", "usage", "--provider", provider_id, "--format", "json"]
         timeout_seconds = self.provider_timeout_seconds(provider_id)
+        proc = None
         try:
-            result = subprocess.run(
+            # start_new_session=True puts the child in its own process group so
+            # we can killpg the whole subtree on timeout — otherwise grandchildren
+            # (node, codex) get reparented to systemd and live forever.
+            proc = subprocess.Popen(
                 cmd,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
-                timeout=timeout_seconds)
+                start_new_session=True,
+            )
+            stdout, stderr = proc.communicate(timeout=timeout_seconds)
+            returncode = proc.returncode
         except subprocess.TimeoutExpired:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            try:
+                proc.communicate(timeout=2)
+            except Exception:
+                pass
             return None, f"{provider_id}: timed out after {timeout_seconds}s"
         except Exception as e:
+            if proc is not None:
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                except Exception:
+                    pass
             return None, f"{provider_id}: {e}"
 
-        payload = self.parse_provider_payload(result.stdout)
-        stderr_summary = self.summarize_stderr(result.stderr, max_lines=1)
+        payload = self.parse_provider_payload(stdout)
+        stderr_summary = self.summarize_stderr(stderr, max_lines=1)
 
         if isinstance(payload, list) and payload:
             first = payload[0]
             if not isinstance(first, dict):
                 return None, f"{provider_id}: invalid payload shape"
-            if result.returncode != 0 and stderr_summary:
+            if returncode != 0 and stderr_summary:
                 return first, f"{provider_id}: {stderr_summary}"
             return first, None
 
         if stderr_summary:
             return None, f"{provider_id}: {stderr_summary}"
-        if result.returncode != 0:
-            return None, f"{provider_id}: exit {result.returncode}"
+        if returncode != 0:
+            return None, f"{provider_id}: exit {returncode}"
         return None, f"{provider_id}: no data"
 
     def fetch_all_providers_data(self):
